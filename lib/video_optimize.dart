@@ -137,7 +137,6 @@ class _VideoFeedViewOptimizedVideoPlayerState extends State<VideoFeedViewOptimiz
               .pause()
               .then((_) {
                 if (mounted) {
-                  // Use post-frame callback to avoid setState during build
                   WidgetsBinding.instance.addPostFrameCallback((_) {
                     if (mounted) setState(() {});
                   });
@@ -151,7 +150,6 @@ class _VideoFeedViewOptimizedVideoPlayerState extends State<VideoFeedViewOptimiz
               .play()
               .then((_) {
                 if (mounted) {
-                  // Use post-frame callback to avoid setState during build
                   WidgetsBinding.instance.addPostFrameCallback((_) {
                     if (mounted) setState(() {});
                   });
@@ -162,16 +160,27 @@ class _VideoFeedViewOptimizedVideoPlayerState extends State<VideoFeedViewOptimiz
               });
         }
       },
-      child: SizedBox.expand(
-        child: FittedBox(
-          key: _playerKey,
-          fit: BoxFit.cover,
-          child: SizedBox(
-            width: controller.value.size.width,
-            height: controller.value.size.height,
-            child: Stack(
-              children: [VideoPlayer(controller), if (_isBuffering) const Center(child: CircularProgressIndicator())],
-            ),
+      child: Center(
+        child: AspectRatio(
+          // Cố định tỷ lệ 16:9 như yêu cầu
+          aspectRatio: 16 / 9,
+          child: Stack(
+            fit: StackFit.expand,
+            children: [
+              FittedBox(
+                key: _playerKey,
+                fit: BoxFit.contain, // Không crop, giữ nguyên toàn bộ khung hình
+                child: SizedBox(
+                  width: controller.value.size.width,
+                  height: controller.value.size.height,
+                  child: VideoPlayer(controller),
+                ),
+              ),
+              if (_isBuffering)
+                const Center(
+                  child: CircularProgressIndicator(),
+                ),
+            ],
           ),
         ),
       ),

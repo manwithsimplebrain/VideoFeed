@@ -1,12 +1,13 @@
+import 'dart:collection';
 import 'dart:io';
 
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/scheduler.dart';
+import 'package:flutter_cache_manager/flutter_cache_manager.dart';
 import 'package:preload_page_view/preload_page_view.dart';
 import 'package:tiktok/video_item.dart';
 import 'package:tiktok/video_optimize.dart';
-import 'package:tiktok/video_cache_manager.dart';
 import 'package:video_player/video_player.dart';
 
 class VideoFeedView extends StatefulWidget {
@@ -19,7 +20,6 @@ class VideoFeedView extends StatefulWidget {
     this.maxControllerCache = 3,
     this.preloadAhead = 2,
     this.physics = const AlwaysScrollableScrollPhysics(),
-    this.maxConcurrentDownloads = 3,
   });
 
   /// The current videos to display
@@ -43,10 +43,6 @@ class VideoFeedView extends StatefulWidget {
 
   /// Scroll behavior
   final ScrollPhysics physics;
-
-  /// Maximum concurrent downloads (default: 3)
-  /// Higher value = faster downloads but more bandwidth usage
-  final int maxConcurrentDownloads;
 
   @override
   State<VideoFeedView> createState() => _VideoFeedViewState();
@@ -75,16 +71,10 @@ class _VideoFeedViewState extends State<VideoFeedView>
   /// Set of video IDs currently being disposed to prevent race conditions
   final Set<String> _disposingControllers = {};
 
-  // Priority queue: higher priority = closer to current page
-  final _downloadQueue = <_DownloadTask>[];
-  final _activeDownloads = <String>{};
+  final _preloadQueue = Queue<String>();
   final _preloadedFiles = <String, File>{};
-  final _cacheManager = OptimizedVideoCacheManager.instance;
+  final _cacheManager = DefaultCacheManager();
   bool _isPreloadingMore = false;
-  
-  // Maximum concurrent downloads
-  int get _maxConcurrentDownloads => widget.maxConcurrentDownloads;
-  int _activeDownloadCount = 0;
 
   @override
   void initState() {
@@ -311,59 +301,27 @@ class _VideoFeedViewState extends State<VideoFeedView>
     return fileInfo?.file;
   }
 
-  /// Load video file in background with priority
-  /// Higher priority = closer to current page (will be downloaded first)
-  void _loadVideoInBackground(String videoUrl, {int priority = 0}) {
-    // Skip if already downloaded, downloading, or in queue
-    if (_preloadedFiles.containsKey(videoUrl) ||
-        _activeDownloads.contains(videoUrl) ||
-        _downloadQueue.any((task) => task.videoUrl == videoUrl)) {
+  /// Load video file in background
+  void _loadVideoInBackground(String videoUrl) {
+    debugPrint("Start load video in BG: $videoUrl");
+    if (_preloadQueue.contains(videoUrl) ||
+        _preloadedFiles.containsKey(videoUrl)) {
       return;
     }
 
-    // Add to priority queue (sorted by priority descending)
-    _downloadQueue.add(_DownloadTask(videoUrl: videoUrl, priority: priority));
-    _downloadQueue.sort((a, b) => b.priority.compareTo(a.priority));
-
-    // Start processing downloads
-    _processDownloadQueue();
-  }
-
-  /// Process download queue with concurrent limit
-  Future<void> _processDownloadQueue() async {
-    // Start downloads up to the concurrent limit
-    while (_activeDownloadCount < _maxConcurrentDownloads &&
-        _downloadQueue.isNotEmpty) {
-      final task = _downloadQueue.removeAt(0);
-      final videoUrl = task.videoUrl;
-
-      if (_preloadedFiles.containsKey(videoUrl) ||
-          _activeDownloads.contains(videoUrl)) {
-        continue;
-      }
-
-      _activeDownloads.add(videoUrl);
-      _activeDownloadCount++;
-
-      // Download in background (non-blocking)
-      _cacheManager
-          .getSingleFile(videoUrl)
-          .then((file) {
-            if (mounted) {
-              _preloadedFiles[videoUrl] = file;
-              debugPrint("✓ Loaded video in BG: $videoUrl (priority: ${task.priority})");
-            }
-          })
-          .catchError((e) {
-            debugPrint('✗ Background cache failed for $videoUrl: $e');
-          })
-          .whenComplete(() {
-            _activeDownloads.remove(videoUrl);
-            _activeDownloadCount--;
-            // Process next item in queue
-            _processDownloadQueue();
-          });
-    }
+    _preloadQueue.add(videoUrl);
+    _cacheManager
+        .getSingleFile(videoUrl)
+        .then((file) {
+          debugPrint("Loaded video and cache in BG: $videoUrl");
+          _preloadedFiles[videoUrl] = file;
+        })
+        .catchError((e) {
+          debugPrint('background cache failed: $e');
+        })
+        .whenComplete(() {
+          _preloadQueue.remove(videoUrl);
+        });
   }
 
   /// Manage the window of controllers around the current page
@@ -464,19 +422,19 @@ class _VideoFeedViewState extends State<VideoFeedView>
 
   Future<void> _preloadNextVideos() async {
     if (_videos.isEmpty) return;
-    
-    // Preload videos with priority based on distance from current page
-    // Video at index _currentPage + 1 has highest priority (priority = widget.preloadAhead)
-    // Video at index _currentPage + 2 has priority = widget.preloadAhead - 1, etc.
-    final startIndex = _currentPage + 1;
-    final endIndex = (startIndex + widget.preloadAhead).clamp(0, _videos.length);
-    
-    for (int i = startIndex; i < endIndex; i++) {
-      final video = _videos[i];
-      final distance = i - _currentPage;
-      // Higher priority for videos closer to current page
-      final priority = widget.preloadAhead - distance + 1;
-      _loadVideoInBackground(video.videoUrl, priority: priority);
+    final videosToPreload = _videos
+        .skip(_currentPage + 1)
+        .take(widget.preloadAhead)
+        .map((v) => v.videoUrl)
+        .where((url) => !_preloadedFiles.containsKey(url));
+
+    for (final videoUrl in videosToPreload) {
+      final videoFile = await _getCachedVideoFile(videoUrl);
+      if ( videoFile != null) {
+        _preloadedFiles[videoUrl] = videoFile;
+      } else {
+        _loadVideoInBackground(videoUrl);
+      }
     }
   }
 
@@ -650,15 +608,4 @@ class _VideoPlayerSurfaceState extends State<_VideoPlayerSurface>
       ),
     );
   }
-}
-
-/// Download task with priority for queue management
-class _DownloadTask {
-  final String videoUrl;
-  final int priority;
-
-  _DownloadTask({
-    required this.videoUrl,
-    required this.priority,
-  });
 }
